@@ -2494,6 +2494,9 @@ ${description || `Milestone: ${title}`}`,
 				case "active_branch_days":
 					config.activeBranchDays = Number.parseInt(readScalar(), 10);
 					break;
+				case "cli_reads_active_branches":
+					config.cliReadsActiveBranches = readScalar().toLowerCase() === "true";
+					break;
 				case "onStatusChange":
 				case "on_status_change":
 					config.onStatusChange = readScalar();
@@ -2533,6 +2536,7 @@ ${description || `Milestone: ${title}`}`,
 			bypassGitHooks: config.bypassGitHooks,
 			checkActiveBranches: config.checkActiveBranches,
 			activeBranchDays: config.activeBranchDays,
+			cliReadsActiveBranches: config.cliReadsActiveBranches,
 			onStatusChange: config.onStatusChange,
 			prefixes: config.prefixes,
 			backlogDirectory: config.backlogDirectory,

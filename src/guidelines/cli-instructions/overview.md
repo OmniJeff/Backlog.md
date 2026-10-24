@@ -24,6 +24,8 @@ Create a decision with `backlog decision create "Title" --context "Why" --decisi
 
 To record a replacement, use `backlog decision edit decision-1 --superseded-by decision-2`; this leaves status unchanged, or combine it with `-s superseded`. The replacement must identify one existing decision and cannot be the decision itself. Pass `--superseded-by ""` to clear the link. Changes set `updated_date`; omitted fields, unknown metadata and unmanaged text stay intact. Run `backlog decision edit --help` for details.
 
+`task list`, `task view` and `task <id>` read the working copy only, unless the project config sets `cli_reads_active_branches: true`; then they report a task's status as the board does, across active branches.
+
 ### Required Guides
 
 Read the matching guide before taking these actions; this overview does not replace it:
