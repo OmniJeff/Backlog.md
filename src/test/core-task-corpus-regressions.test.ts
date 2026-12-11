@@ -539,6 +539,79 @@ describe("Core shared task corpus regressions", () => {
 		expect(fetches).toBe(2);
 	});
 
+	it("leaves out a branch copy of a task the main line has since replaced, however long ago", async () => {
+		await saveRemoteEnabledConfig("Core main-line replaced branch copy");
+		const originDir = trackDir("origin");
+		await mkdir(originDir, { recursive: true });
+		await $`git init --bare -b main`.cwd(originDir).quiet();
+		await $`git remote add origin ${originDir}`.cwd(testDir).quiet();
+		const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+		const donePath = await writeTask(
+			core.filesystem.tasksDir,
+			"task-1 - Before retitle.md",
+			task("TASK-1", "Before retitle", "Done"),
+		);
+		await commit("Finish the task", daysAgo(50));
+		await $`git push -u origin main`.cwd(testDir).quiet();
+
+		// Cut while main held Done, and kept active by a recent commit of its own elsewhere.
+		await $`git switch -c cut-before`.cwd(testDir).quiet();
+		await Bun.write(join(testDir, "notes.md"), "Another change\n");
+		await commit("Change another file", recentCommitDate(60));
+		await $`git push -u origin cut-before`.cwd(testDir).quiet();
+		await $`git switch main`.cwd(testDir).quiet();
+		await $`git branch -D cut-before`.cwd(testDir).quiet();
+
+		// Before the active-branch window, main moved the task back and retitled it.
+		await unlink(donePath);
+		await writeTask(core.filesystem.tasksDir, "task-1 - Moved back.md", task("TASK-1", "Moved back", "In Progress"));
+		await commit("Move the task back", daysAgo(40));
+		await $`git push origin main`.cwd(testDir).quiet();
+		await $`git remote set-head origin main`.cwd(testDir).quiet();
+
+		expect(await trackCore(new Core(testDir)).getTask("TASK-1")).toMatchObject({
+			status: "In Progress",
+			title: "Moved back",
+			source: "local",
+		});
+
+		// A copy a branch changed itself still counts.
+		await $`git switch -c finish-again`.cwd(testDir).quiet();
+		await writeTask(core.filesystem.tasksDir, "task-1 - Moved back.md", task("TASK-1", "Moved back", "Done"));
+		await commit("Finish the task again", recentCommitDate(30));
+		await $`git push -u origin finish-again`.cwd(testDir).quiet();
+		await $`git switch main`.cwd(testDir).quiet();
+		await $`git branch -D finish-again`.cwd(testDir).quiet();
+		expect(await trackCore(new Core(testDir)).getTask("TASK-1")).toMatchObject({
+			status: "Done",
+			source: "remote",
+			branch: "finish-again",
+		});
+	});
+
+	it("passes over a checkout's own copy of a task the main line has since replaced", async () => {
+		await saveRemoteEnabledConfig("Core main-line replaced working copy");
+		const originDir = trackDir("origin");
+		await mkdir(originDir, { recursive: true });
+		await $`git init --bare -b main`.cwd(originDir).quiet();
+		await $`git remote add origin ${originDir}`.cwd(testDir).quiet();
+		await writeTask(core.filesystem.tasksDir, "task-1 - Shared.md", task("TASK-1", "Shared", "Done"));
+		await commit("Finish the task", recentCommitDate(3));
+		await writeTask(core.filesystem.tasksDir, "task-1 - Shared.md", task("TASK-1", "Shared", "In Progress"));
+		await commit("Move the task back", recentCommitDate(2));
+		await $`git push -u origin main`.cwd(testDir).quiet();
+		// This checkout has not pulled the move back.
+		await $`git reset --hard HEAD~1`.cwd(testDir).quiet();
+
+		const behind = trackCore(new Core(testDir));
+		expect(await behind.getTask("TASK-1")).toMatchObject({ status: "In Progress", source: "remote", branch: "main" });
+		expect((await behind.queryTasks({ includeCrossBranch: true })).map((entry) => entry.status)).toEqual([
+			"In Progress",
+		]);
+		// Writes still resolve the working copy.
+		expect(await behind.loadTaskById("TASK-1", { includeCrossBranch: false })).toMatchObject({ status: "Done" });
+	});
+
 	it("cancels a load before it starts a remote refresh", async () => {
 		await saveRemoteEnabledConfig("Core cancellation before fetch");
 		const git = core.gitOps;

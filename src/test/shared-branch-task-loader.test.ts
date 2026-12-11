@@ -136,6 +136,76 @@ describe("shared immutable branch task loading", () => {
 		expect(retained.entries[0]?.task).toMatchObject({ title: "Shared", source: "local-branch", branch: "feature" });
 	});
 
+	it("leaves out a branch copy whose exact content the main line held and has since replaced", async () => {
+		const blob = (digit: string) => ({ id: digit.repeat(40), isSymlink: false });
+		const sentBack = "backlog/tasks/task-1 - Sent back.md";
+		const archived = "backlog/archive/tasks/task-2 - Archived.md";
+		const mainLine = "a".repeat(40);
+		const movedMainLine = "9".repeat(40);
+		// The main line held task-1 as 1, then 2 (its current copy), and task-2 as 3, which it has since
+		// archived unchanged.
+		const mainTree = new Map([
+			[sentBack, blob("2")],
+			[archived, blob("3")],
+		]);
+		const trees = new Map([
+			[mainLine, mainTree],
+			[movedMainLine, mainTree],
+			// Cut while the main line held 1, then committed elsewhere: the copy is main's old one.
+			["b".repeat(40), new Map([[sentBack, blob("1")]])],
+			// The same old content under the title the task had then.
+			["c".repeat(40), new Map([["backlog/tasks/task-1 - Before retitle.md", blob("1")]])],
+			// A change the branch made itself.
+			["d".repeat(40), new Map([[sentBack, blob("4")]])],
+			// Still active here, with the content the main line archived.
+			["e".repeat(40), new Map([["backlog/tasks/task-2 - Archived.md", blob("3")]])],
+		]);
+		const historyReads: Array<[string, string]> = [];
+		const git = {
+			listTreeBlobs: async (commit: string) => trees.get(commit) ?? new Map(),
+			getBranchLastModifiedMap: async () => new Map(),
+			listHistoryBlobs: async (ref: string, path: string) => {
+				historyReads.push([ref, path]);
+				return new Set(["1", "2", "3"].map((digit) => digit.repeat(40)));
+			},
+			showFile: async (_commit: string, path: string) =>
+				taskMarkdown(path.includes("task-2") ? "TASK-2" : "TASK-1", "Branch copy"),
+		} as unknown as GitOperations;
+		const tips: GitBranchTip[] = [
+			{ name: "main", commit: "0".repeat(40), current: true },
+			{ name: "origin/main", commit: mainLine, current: false },
+			{ name: "origin/cut-before", commit: "b".repeat(40), current: false },
+			{ name: "origin/cut-before-retitle", commit: "c".repeat(40), current: false },
+			{ name: "origin/own-change", commit: "d".repeat(40), current: false },
+			{ name: "origin/before-archive", commit: "e".repeat(40), current: false },
+		];
+		const loader = new BranchTaskLoader(git);
+		const result = await loader.load(tips, config, [], true, "backlog", undefined, "main", [], mainLine);
+
+		expect(result.complete).toBe(true);
+		expect(result.replacedBlobs).toEqual(new Set(["1".repeat(40)]));
+		expect(result.entries.map((entry) => `${entry.branch} ${entry.path}`).sort()).toEqual([
+			"origin/before-archive backlog/tasks/task-2 - Archived.md",
+			`origin/main ${archived}`,
+			`origin/main ${sentBack}`,
+			`origin/own-change ${sentBack}`,
+		]);
+		// The whole history, read once per main-line tip.
+		expect(historyReads).toEqual([[mainLine, "backlog/tasks"]]);
+		await loader.load(tips, config, [], true, "backlog", undefined, "main", [], mainLine);
+		expect(historyReads).toHaveLength(1);
+		await loader.load(tips, config, [], true, "backlog", undefined, "main", [], movedMainLine);
+		expect(historyReads).toEqual([
+			[mainLine, "backlog/tasks"],
+			[movedMainLine, "backlog/tasks"],
+		]);
+
+		// Without a main line every copy counts, as before.
+		const unruled = await new BranchTaskLoader(git).load(tips, config, [], true);
+		expect(unruled.replacedBlobs).toBeUndefined();
+		expect(unruled.entries).toHaveLength(6);
+	});
+
 	it("reads only the disputed ID's blobs when a filename changes in a warm working copy", async () => {
 		const projectRoot = createUniqueTestDir("retitled-branch-task");
 		const core = new Core(projectRoot);

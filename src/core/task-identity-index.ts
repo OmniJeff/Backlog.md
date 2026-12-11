@@ -14,6 +14,11 @@ export interface TaskIdentityRecord {
 	lastModified: Date;
 	task?: Task;
 	workingCopy?: boolean;
+	/**
+	 * A working copy whose exact content the main line once held and has since replaced, as on a
+	 * checkout that has not pulled the replacement: it counts only when no other copy is left.
+	 */
+	replaced?: boolean;
 }
 
 interface TaskIdentityPathContext {
@@ -140,7 +145,10 @@ function selectTaskRecord(
 	statuses: string[],
 	strategy: "most_recent" | "most_progressed",
 ): TaskIdentityRecord | undefined {
-	const candidates = records.filter((record) => record.task);
+	const readable = records.filter((record) => record.task);
+	// A working copy the main line has replaced is an older version of the task: any other copy wins.
+	const current = readable.filter((record) => !record.replaced);
+	const candidates = current.length > 0 ? current : readable;
 	return [...candidates].sort((left, right) => {
 		if (strategy === "most_progressed") {
 			const leftRank = Math.max(0, statuses.indexOf(left.task?.status ?? ""));
@@ -277,6 +285,15 @@ export class TaskIdentityIndex {
 	}
 
 	withWorkingCopyCorpus(activeTasks: Task[], archivedTasks: Task[]): TaskIdentityIndex {
+		// A replaced mark belongs to the file's content: a working copy keeps it while its file reads
+		// the same, and an edit drops it.
+		const replacedVersions = new Set(
+			this.records
+				.filter((record) => record.workingCopy && record.replaced && record.task?.revision)
+				.map((record) => `${record.path}\0${record.task?.revision}`),
+		);
+		const replaced = (task: Task) =>
+			task.revision !== undefined && replacedVersions.has(`${task.filePath ?? task.id}\0${task.revision}`);
 		const records = this.records.filter((record) => !record.workingCopy);
 		for (const task of activeTasks) {
 			records.push({
@@ -289,6 +306,7 @@ export class TaskIdentityIndex {
 					(task.updatedDate ? (parseStoredUtcDate(task.updatedDate) ?? new Date(Number.NaN)) : new Date(0)),
 				task: { ...task, source: "local" },
 				workingCopy: true,
+				...(replaced(task) && { replaced: true }),
 			});
 		}
 		for (const task of archivedTasks) {
@@ -302,6 +320,7 @@ export class TaskIdentityIndex {
 					(task.updatedDate ? (parseStoredUtcDate(task.updatedDate) ?? new Date(Number.NaN)) : new Date(0)),
 				task: { ...task, source: "archived" },
 				workingCopy: true,
+				...(replaced(task) && { replaced: true }),
 			});
 		}
 		return new TaskIdentityIndex(records, this.context, this.statuses, this.resolutionStrategy);
