@@ -271,6 +271,28 @@ describe("TaskIdentityIndex", () => {
 			expect(index([older, newer]).getTasks()[0]?.title).toBe("Newer branch copy");
 		});
 
+		it("passes over a working copy the main line has replaced while another copy is left", () => {
+			// A checkout that has not pulled the main line's move from Done back to In Progress.
+			const behind: TaskIdentityRecord = {
+				...working("Done", "2026-10-21T10:00:00Z"),
+				path: `/repo/${path}`,
+				replaced: true,
+			};
+			if (!behind.task) throw new Error("Expected the working copy's task");
+			behind.task = { ...behind.task, filePath: behind.path, revision: "done-revision" };
+			const mainLine = { ...branch("In Progress", "2026-10-20T10:00:00Z"), branch: "origin/main" };
+			const corpus = index([behind, mainLine]);
+			expect(corpus.getTasks()[0]).toMatchObject({ status: "In Progress", title: "Branch copy" });
+			expect(corpus.resolveForMutation("1")).toMatchObject({ status: "found", task: { title: "Working copy" } });
+			expect(index([behind]).getTasks()[0]?.status).toBe("Done");
+
+			// The mark stays with the file's content across a working-copy refresh; an edit drops it.
+			const unchanged = behind.task;
+			expect(corpus.withWorkingCopyCorpus([unchanged], []).getTasks()[0]?.status).toBe("In Progress");
+			const edited = { ...unchanged, revision: "edited-revision" };
+			expect(corpus.withWorkingCopyCorpus([edited], []).getTasks()[0]?.status).toBe("Done");
+		});
+
 		it("leaves most_recent as it was: the working copy ahead of a later branch commit", () => {
 			const records = [working("In Progress", "2026-10-19T10:00:00Z"), branch("To Do", "2026-10-20T10:00:00Z")];
 			const mostRecent = new TaskIdentityIndex(records, context, ["To Do", "In Progress", "Done"], "most_recent");

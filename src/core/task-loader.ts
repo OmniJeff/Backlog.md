@@ -42,6 +42,12 @@ export interface BranchTaskLoadResult {
 	entries: BranchTaskStateEntry[];
 	/** False when at least one branch index or selected task payload could not be read. */
 	complete: boolean;
+	/**
+	 * Blob ids of task files the main line once held and has since replaced, present when its history
+	 * was read. A branch copy with one of them is an older version of the task, not a branch's
+	 * progress, and is left out of `entries`.
+	 */
+	replacedBlobs?: ReadonlySet<string>;
 }
 
 function extractConfiguredTaskId(filePath: string, prefix: string): string | null {
@@ -310,12 +316,14 @@ function chooseHydrationCandidates(
 export class BranchTaskLoader {
 	private readonly commitIndexCache = new Map<string, Promise<readonly CachedTaskTreeEntry[]>>();
 	private readonly taskCache = new Map<string, { commit: string; promise: Promise<Task | null> }>();
+	private replacedBlobsCache: { key: string; promise: Promise<ReadonlySet<string>> } | null = null;
 
 	constructor(private readonly git: GitOperations) {}
 
 	clear(): void {
 		this.commitIndexCache.clear();
 		this.taskCache.clear();
+		this.replacedBlobsCache = null;
 	}
 
 	retainSnapshot(
@@ -346,6 +354,7 @@ export class BranchTaskLoader {
 		onProgress?: (message: string) => void,
 		currentBranch?: string,
 		archivedTasks: Task[] = [],
+		mainLineTip?: string,
 	): Promise<BranchTaskLoadResult> {
 		const branchRefs = await this.getPinnedBranchRefs(tips, userConfig, currentBranch);
 		if (branchRefs.length === 0) return { entries: [], complete: true };
@@ -365,14 +374,28 @@ export class BranchTaskLoader {
 		const CONCURRENCY = 4;
 		let complete = true;
 
+		// Read beside the branch trees; a branch's copies are filtered once both are in.
+		const replacedBlobsRead: Promise<ReadonlySet<string> | undefined> = mainLineTip
+			? this.loadReplacedBlobs(mainLineTip, backlogDir, prefix, historyCutoff).catch((error) => {
+					complete = false;
+					if (process.env.DEBUG) {
+						console.debug(`Skipping the main line's task history at ${mainLineTip}: ${error}`);
+					}
+					return undefined;
+				})
+			: Promise.resolve(undefined);
+
 		const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
 			while (queue.length > 0) {
 				const branchRef = queue.pop();
 				if (!branchRef) break;
 				try {
 					const tree = await this.loadCommitIndex(branchRef.commit, backlogDir, prefix, historyCutoff);
+					const replacedBlobs = await replacedBlobsRead;
 					const index = branchRef.source === "remote" ? remoteIndex : localIndex;
 					for (const cached of tree) {
+						// Content the main line held and has since replaced: this branch never changed the file.
+						if (!cached.blob.isSymlink && replacedBlobs?.has(cached.blob.id)) continue;
 						const lastModified = new Date(cached.lastModified);
 						const entry: RemoteIndexEntry = {
 							id: cached.id,
@@ -409,6 +432,7 @@ export class BranchTaskLoader {
 			}
 		});
 		await Promise.all(workers);
+		const replacedBlobs = await replacedBlobsRead;
 
 		const localById = new Map(localTasks.map((task) => [canonicalTaskId(task.id), task]));
 		const strategy = userConfig?.taskResolutionStrategy ?? "most_progressed";
@@ -450,6 +474,7 @@ export class BranchTaskLoader {
 		return {
 			entries: stateEntries,
 			complete: complete && hydrationResults.every(Boolean),
+			...(replacedBlobs && { replacedBlobs }),
 		};
 	}
 
@@ -491,6 +516,39 @@ export class BranchTaskLoader {
 
 	private commitIndexKey(commit: string, backlogDir: string, prefix: string, cutoff: Date | undefined): string {
 		return JSON.stringify([commit, backlogDir, prefix.toLowerCase(), cutoff?.getTime() ?? null]);
+	}
+
+	/**
+	 * The blobs the main line's tasks directory held at any point in its history and that its tip no
+	 * longer holds anywhere under the backlog directory, so a task archived unchanged keeps its content.
+	 * The history is read in full, since a task replaced before the active-branch window is still
+	 * replaced, and once per main-line tip.
+	 */
+	private async loadReplacedBlobs(
+		mainLineTip: string,
+		backlogDir: string,
+		prefix: string,
+		historyCutoff: Date | undefined,
+	): Promise<ReadonlySet<string>> {
+		const key = JSON.stringify([mainLineTip, backlogDir, prefix.toLowerCase()]);
+		if (this.replacedBlobsCache?.key !== key) {
+			const promise = (async (): Promise<ReadonlySet<string>> => {
+				const [history, tip] = await Promise.all([
+					this.git.listHistoryBlobs(mainLineTip, `${backlogDir}/${DEFAULT_DIRECTORIES.TASKS}`),
+					this.loadCommitIndex(mainLineTip, backlogDir, prefix, historyCutoff),
+				]);
+				for (const entry of tip) history.delete(entry.blob.id);
+				return history;
+			})();
+			this.replacedBlobsCache = { key, promise };
+		}
+		const cached = this.replacedBlobsCache;
+		try {
+			return await cached.promise;
+		} catch (error) {
+			if (this.replacedBlobsCache === cached) this.replacedBlobsCache = null;
+			throw error;
+		}
 	}
 
 	private async loadCommitIndex(

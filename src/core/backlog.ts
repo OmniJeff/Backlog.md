@@ -781,6 +781,7 @@ export class Core {
 		repositoryRoot?: string | null,
 		filesystem = this.fs,
 		git = this.git,
+		replacedBlobs: ReadonlySet<string> = new Set(),
 	): Promise<TaskIdentityIndex> {
 		const records: TaskIdentityRecord[] = [];
 		for (const task of localTasks) {
@@ -808,6 +809,17 @@ export class Core {
 				task: { ...task, source: "archived" },
 				workingCopy: true,
 			});
+		}
+		// A checkout that has not pulled the main line's latest copy of a task still holds a copy the
+		// main line replaced. Mark it, as the branch loader drops a branch copy with that content, so
+		// the identity index passes over it when another copy is left.
+		if (replacedBlobs.size > 0 && branchRecords.length > 0) {
+			const paths = records.flatMap((record) => (record.task?.filePath ? [record.task.filePath] : []));
+			const blobs = await git.hashFiles(paths);
+			for (const record of records) {
+				const blob = record.task?.filePath ? blobs.get(record.task.filePath) : undefined;
+				if (blob && replacedBlobs.has(blob)) record.replaced = true;
+			}
 		}
 		records.push(...branchRecords);
 
@@ -6101,11 +6113,14 @@ export class Core {
 		// Skip entirely when cross-branch scanning is disabled
 		const branchStateEntries: BranchTaskStateEntry[] = [];
 		let branchLoadComplete = true;
+		let replacedBlobs: ReadonlySet<string> | undefined;
 
 		let backlogDir: string | null = null;
 		if (shouldLoadBranches) {
 			progressCallback?.(getTaskLoadingMessage(config));
 			backlogDir = filesystem.backlogDirName;
+			// The main line is a remote's branch, so a project that reads no remote state has none.
+			const mainLineTip = config?.remoteOperations === false ? null : await git.resolveMainLineTip();
 			const branchLoad = await branchTaskLoader.load(
 				snapshotBefore.branchTips,
 				config,
@@ -6115,9 +6130,11 @@ export class Core {
 				progressCallback,
 				snapshotBefore.currentBranch,
 				archivedTasks,
+				mainLineTip ?? undefined,
 			);
 			branchStateEntries.push(...branchLoad.entries);
 			branchLoadComplete = branchLoad.complete;
+			replacedBlobs = branchLoad.replacedBlobs;
 			if (projectChanged()) return await retryForCurrentProject();
 		}
 
@@ -6143,6 +6160,7 @@ export class Core {
 			undefined,
 			filesystem,
 			git,
+			replacedBlobs,
 		);
 		if (projectChanged()) return await retryForCurrentProject();
 		const filteredTasks = identityIndex.getTasks(options.visibleArchived ?? includeArchived);

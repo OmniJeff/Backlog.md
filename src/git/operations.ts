@@ -12,6 +12,8 @@ type GitPathContext = {
 type GitConfigLoader = () => Promise<BacklogConfig | null>;
 
 const FETCH_TIMEOUT_MS = 10_000;
+/** The modes of a blob that holds a file's content, rather than a symlink's target. */
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 export interface GitBranchTip {
 	name: string;
@@ -894,6 +896,69 @@ export class GitOperations {
 		return blobs;
 	}
 
+	/**
+	 * Every blob id a regular file under `path` held in any commit reachable from `ref`. One `git log`
+	 * over the whole history: no date bound, every side of a merge, and a merge's own changes, so a
+	 * version replaced long ago is still known.
+	 */
+	async listHistoryBlobs(ref: string, path: string): Promise<Set<string>> {
+		const blobs = new Set<string>();
+		if (!(await this.isRepository())) {
+			return blobs;
+		}
+		const { stdout } = await this.execGit(
+			[
+				"log",
+				"--full-history",
+				"--diff-merges=first-parent",
+				"--no-renames",
+				"--raw",
+				"--no-abbrev",
+				"--format=",
+				"-z",
+				ref,
+				"--",
+				path,
+			],
+			{ readOnly: true },
+		);
+		// Each change is `:<old mode> <new mode> <old blob> <new blob> <status>`, its path the next record.
+		for (const record of stdout.split("\0")) {
+			const change = /^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]/.exec(record);
+			if (!change) continue;
+			const [, oldMode, newMode, oldBlob, newBlob] = change;
+			if (oldBlob && REGULAR_FILE_MODES.has(oldMode ?? "")) blobs.add(oldBlob);
+			if (newBlob && REGULAR_FILE_MODES.has(newMode ?? "")) blobs.add(newBlob);
+		}
+		return blobs;
+	}
+
+	/**
+	 * The blob id each working-tree file would be stored as, by path, from one `git hash-object` for
+	 * all of them. Empty when Git cannot hash them.
+	 */
+	async hashFiles(filePaths: readonly string[]): Promise<Map<string, string>> {
+		const hashes = new Map<string, string>();
+		if (filePaths.length === 0 || !(await this.isRepository())) {
+			return hashes;
+		}
+		try {
+			const { stdout } = await this.execGit(["hash-object", "--stdin-paths"], {
+				readOnly: true,
+				input: `${filePaths.join("\n")}\n`,
+			});
+			const ids = stdout.split("\n").filter(Boolean);
+			if (ids.length !== filePaths.length) return hashes;
+			filePaths.forEach((filePath, index) => {
+				const id = ids[index];
+				if (id) hashes.set(filePath, id);
+			});
+		} catch {
+			// A file removed since it was listed fails the whole read; nothing is marked.
+		}
+		return hashes;
+	}
+
 	async hashFile(filePath: string): Promise<string | null> {
 		await this.loadConfigIfNeeded();
 		if (this.config?.filesystemOnly) {
@@ -958,6 +1023,33 @@ export class GitOperations {
 			return null;
 		}
 	}
+
+	/**
+	 * The tip of the main line, the remote's default branch: `origin/HEAD` where the clone recorded
+	 * it, else `origin/main`. Null when neither resolves.
+	 */
+	async resolveMainLineTip(remote = "origin"): Promise<string | null> {
+		if (!(await this.isRepository())) {
+			return null;
+		}
+		const head = `refs/remotes/${remote}/HEAD`;
+		const main = `refs/remotes/${remote}/main`;
+		try {
+			// One read for both; a symbolic `HEAD` reports the commit it points to.
+			const { stdout } = await this.execGit(["for-each-ref", "--format=%(refname)%00%(objectname)", head, main], {
+				readOnly: true,
+			});
+			const tips = new Map<string, string>();
+			for (const line of stdout.split("\n")) {
+				const [refname, commit] = line.split("\0");
+				if (refname && commit) tips.set(refname, commit);
+			}
+			return tips.get(head) ?? tips.get(main) ?? null;
+		} catch {
+			return null;
+		}
+	}
+
 	/**
 	 * Build a map of file -> last modified date for all files in a directory in one git log pass
 	 * Much more efficient than individual getFileLastModifiedTime calls
